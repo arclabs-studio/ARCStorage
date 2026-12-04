@@ -58,9 +58,9 @@ enum CloudKitEntitlements {
     /// - Returns: The entitlements, or `nil` when the image is unsigned or carries no
     ///   entitlements blob.
     static func entitlements(inMachOImage image: Data) -> [String: Any]? {
-        for sliceOffset in sliceOffsets(in: image) {
-            guard let signature = codeSignatureRange(in: image, sliceOffset: sliceOffset),
-                  let plist = entitlementsPlist(in: image, signatureOffset: signature) else {
+        for slice in sliceRanges(in: image) {
+            guard let signature = codeSignatureRange(in: image, slice: slice),
+                  let plist = entitlementsPlist(in: image, signature: signature) else {
                 continue
             }
             return plist
@@ -97,78 +97,103 @@ extension CloudKitEntitlements {
         "com.apple.developer.icloud-container-identifiers"
     }
 
-    /// The offsets of the 64-bit Mach-O slices in the image: one for a thin binary, several for fat.
-    fileprivate static func sliceOffsets(in image: Data) -> [Int] {
+    /// The bounded ranges of supported 64-bit Mach-O slices.
+    fileprivate static func sliceRanges(in image: Data) -> [Range<Int>] {
         guard let magic: UInt32 = image.integer(at: 0, bigEndian: false) else { return [] }
         if magic == machHeader64Magic {
-            return [0]
+            return image.count >= 32 ? [0 ..< image.count] : []
         }
-
         guard magic.byteSwapped == fatMagic || magic == fatMagic,
-              let architectureCount: UInt32 = image.integer(at: 4, bigEndian: true) else {
+              let architectureCount: UInt32 = image.integer(at: 4, bigEndian: true),
+              image.count >= 8,
+              Int(architectureCount) <= (image.count - 8) / 20 else {
             return []
         }
-        // fat_arch: cputype, cpusubtype, offset, size, align — 4 × UInt32 plus align.
-        let architectureSize = 20
+        let tableEnd = 8 + Int(architectureCount) * 20
         return (0 ..< Int(architectureCount)).compactMap { index in
-            let base = 8 + index * architectureSize
+            let base = 8 + index * 20
             guard let offset: UInt32 = image.integer(at: base + 8, bigEndian: true),
+                  let size: UInt32 = image.integer(at: base + 12, bigEndian: true),
+                  Int(offset) >= tableEnd,
+                  Int(offset) <= image.count,
+                  size >= 32,
+                  Int(size) <= image.count - Int(offset),
                   let sliceMagic: UInt32 = image.integer(at: Int(offset), bigEndian: false),
                   sliceMagic == machHeader64Magic else {
                 return nil
             }
-            return Int(offset)
+            return Int(offset) ..< Int(offset) + Int(size)
         }
     }
 
-    /// The file offset of the slice's `LC_CODE_SIGNATURE` payload, if it has one.
-    fileprivate static func codeSignatureRange(in image: Data, sliceOffset: Int) -> Int? {
-        // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved.
-        guard let commandCount: UInt32 = image.integer(at: sliceOffset + 16, bigEndian: false) else {
+    /// The slice's LC_CODE_SIGNATURE range, constrained by both datasize and fat_arch.size.
+    fileprivate static func codeSignatureRange(in image: Data, slice: Range<Int>) -> Range<Int>? {
+        guard let commandCount: UInt32 = image.integer(at: slice.lowerBound + 16, bigEndian: false),
+              let commandsSize: UInt32 = image.integer(at: slice.lowerBound + 20, bigEndian: false),
+              Int(commandsSize) <= slice.count - 32,
+              Int(commandCount) <= Int(commandsSize) / 8 else {
             return nil
         }
-        var cursor = sliceOffset + 32
+        var cursor = slice.lowerBound + 32
+        let commandsEnd = cursor + Int(commandsSize)
         for _ in 0 ..< commandCount {
-            guard let command: UInt32 = image.integer(at: cursor, bigEndian: false),
+            guard commandsEnd - cursor >= 8,
+                  let command: UInt32 = image.integer(at: cursor, bigEndian: false),
                   let commandSize: UInt32 = image.integer(at: cursor + 4, bigEndian: false),
-                  commandSize >= 8 else {
+                  commandSize >= 8,
+                  Int(commandSize) <= commandsEnd - cursor else {
                 return nil
             }
             if command == loadCommandCodeSignature {
-                guard let dataOffset: UInt32 = image.integer(at: cursor + 8, bigEndian: false) else {
+                guard commandSize >= 16,
+                      let offset: UInt32 = image.integer(at: cursor + 8, bigEndian: false),
+                      let size: UInt32 = image.integer(at: cursor + 12, bigEndian: false),
+                      Int(offset) >= commandsEnd - slice.lowerBound,
+                      Int(offset) <= slice.count,
+                      size >= 12,
+                      Int(size) <= slice.count - Int(offset) else {
                     return nil
                 }
-                return sliceOffset + Int(dataOffset)
+                let start = slice.lowerBound + Int(offset)
+                return start ..< start + Int(size)
             }
             cursor += Int(commandSize)
         }
         return nil
     }
 
-    /// The entitlements plist inside a `CS_SuperBlob`, if one of its blobs carries entitlements.
-    fileprivate static func entitlementsPlist(in image: Data, signatureOffset: Int) -> [String: Any]? {
-        guard let magic: UInt32 = image.integer(at: signatureOffset, bigEndian: true),
+    /// XML entitlements inside the SuperBlob, bounded by its declared length and signature range.
+    fileprivate static func entitlementsPlist(in image: Data, signature: Range<Int>) -> [String: Any]? {
+        let start = signature.lowerBound
+        guard let magic: UInt32 = image.integer(at: start, bigEndian: true),
               magic == embeddedSignatureMagic,
-              let blobCount: UInt32 = image.integer(at: signatureOffset + 12, bigEndian: true) else {
+              let length: UInt32 = image.integer(at: start + 4, bigEndian: true),
+              length >= 12,
+              Int(length) <= signature.count,
+              let blobCount: UInt32 = image.integer(at: start + 8, bigEndian: true),
+              Int(blobCount) <= (Int(length) - 12) / 8 else {
             return nil
         }
-        // CS_BlobIndex: type, offset — both big-endian, following the 12-byte SuperBlob header.
+        // CS_SuperBlob has three UInt32 fields; its index begins at +12, count is at +8.
+        let indexEnd = 12 + Int(blobCount) * 8
         for index in 0 ..< Int(blobCount) {
-            let indexOffset = signatureOffset + 12 + index * 8
-            guard let blobOffset: UInt32 = image.integer(at: indexOffset + 4, bigEndian: true) else {
+            let indexOffset = start + 12 + index * 8
+            guard let slot: UInt32 = image.integer(at: indexOffset, bigEndian: true),
+                  slot == 5,
+                  let offset: UInt32 = image.integer(at: indexOffset + 4, bigEndian: true),
+                  Int(offset) >= indexEnd,
+                  Int(offset) <= Int(length) - 8 else {
                 continue
             }
-            let blobStart = signatureOffset + Int(blobOffset)
+            let blobStart = start + Int(offset)
             guard let blobMagic: UInt32 = image.integer(at: blobStart, bigEndian: true),
                   blobMagic == embeddedEntitlementsMagic,
                   let blobLength: UInt32 = image.integer(at: blobStart + 4, bigEndian: true),
-                  blobLength > 8 else {
+                  blobLength > 8,
+                  Int(blobLength) <= Int(length) - Int(offset) else {
                 continue
             }
-            let payloadStart = blobStart + 8
-            let payloadEnd = blobStart + Int(blobLength)
-            guard payloadEnd <= image.count else { continue }
-            let payload = image.subdata(in: payloadStart ..< payloadEnd)
+            let payload = image.subdata(in: blobStart + 8 ..< blobStart + Int(blobLength))
             let plist = try? PropertyListSerialization.propertyList(from: payload, format: nil)
             if let plist = plist as? [String: Any] {
                 return plist
@@ -201,7 +226,7 @@ extension Data {
     /// offset runs past the end of the data.
     fileprivate func integer<T: FixedWidthInteger>(at offset: Int, bigEndian: Bool) -> T? {
         let size = MemoryLayout<T>.size
-        guard offset >= 0, offset + size <= count else { return nil }
+        guard offset >= 0, size <= count, offset <= count - size else { return nil }
         let start = index(startIndex, offsetBy: offset)
         let value = subdata(in: start ..< index(start, offsetBy: size))
             .withUnsafeBytes { $0.loadUnaligned(as: T.self) }
